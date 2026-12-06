@@ -24,7 +24,7 @@ namespace GunGame.Models
     public class DatabaseSettings
     {
         public DBConfig StatsDB { get; set; } = null!;
-        public DBConfig OnlineDB { get; set; }  = null!;
+        public OnlineDBConfig OnlineDB { get; set; }  = null!;
     }
     public class DBConfig
     {
@@ -46,6 +46,11 @@ namespace GunGame.Models
         public string DatabaseName { get; set; } = "";
         [JsonPropertyName("Comment")]
         public string Comment { get; set; } = "";
+    }
+    public class OnlineDBConfig : DBConfig
+    {
+        [JsonPropertyName("RecordBots")]
+        public bool RecordBots { get; set; } = false;
     }
     public class WeaponInfo
     {

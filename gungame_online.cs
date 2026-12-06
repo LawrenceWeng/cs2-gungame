@@ -19,10 +19,10 @@ namespace GunGame.Online
 	{
         private GunGame Plugin;
         private MySqlConnection _mysqlConn = null!;
-        public DBConfig config = new();
+        public OnlineDBConfig config = new();
         public bool OnlineReportEnable = false;
         public bool SavingPlayer = false;
-		public OnlineManager(DBConfig dBConfig, GunGame plugin) 
+		public OnlineManager(OnlineDBConfig dBConfig, GunGame plugin)
 		{
             Plugin = plugin;
             config = dBConfig;
@@ -71,8 +71,19 @@ namespace GunGame.Online
 
         public async Task SavePlayerData(GGPlayer player, string team)
 		{
-            if (!OnlineReportEnable)
+            if (!OnlineReportEnable || player == null || !OnlinePlayerIdentity.ShouldRecord(player.IsBot, config.RecordBots))
                 return;
+
+            ulong onlinePlayerId;
+            try
+            {
+                onlinePlayerId = OnlinePlayerIdentity.GetDatabaseId(player.IsBot, player.SavedSteamID, player.Slot);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return;
+            }
+
             int attempts = 0;
             while (SavingPlayer && attempts < 10)
             {
@@ -85,9 +96,8 @@ namespace GunGame.Online
                 return;
             }
 
-            if (player == null || player.SavedSteamID == 0) return;
             SavingPlayer = true;
-			string safePlayerName = System.Net.WebUtility.HtmlEncode(player.PlayerName);
+			string safePlayerName = System.Net.WebUtility.HtmlEncode(OnlinePlayerIdentity.GetStoredNickname(player.IsBot, player.PlayerName));
 
 
             var sql = "INSERT INTO `realtime_stats` (`id`, `nickname`, `level`, `team`) " +
@@ -98,7 +108,7 @@ namespace GunGame.Online
                 await _mysqlConn.OpenAsync();
                 using (var command = new MySqlCommand(sql, _mysqlConn))
                 {
-                    command.Parameters.AddWithValue("@id", player.SavedSteamID);
+                    command.Parameters.AddWithValue("@id", onlinePlayerId);
                     command.Parameters.AddWithValue("@PlayerName", safePlayerName);
                     command.Parameters.AddWithValue("@level", player.Level);
                     command.Parameters.AddWithValue("@team", team);
@@ -119,8 +129,19 @@ namespace GunGame.Online
 		}
         public async Task RemovePlayerData(GGPlayer player)
         {
-            if (!OnlineReportEnable)
+            if (!OnlineReportEnable || player == null)
                 return;
+
+            ulong onlinePlayerId;
+            try
+            {
+                onlinePlayerId = OnlinePlayerIdentity.GetDatabaseId(player.IsBot, player.SavedSteamID, player.Slot);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return;
+            }
+
             int attempts = 0;
             while (SavingPlayer && attempts < 10)
             {
@@ -140,7 +161,7 @@ namespace GunGame.Online
 
                 using (var command = new MySqlCommand(query, _mysqlConn))
                 {
-                    command.Parameters.AddWithValue("@authid", player.SavedSteamID);
+                    command.Parameters.AddWithValue("@authid", onlinePlayerId);
                         await command.ExecuteNonQueryAsync();
                 }
             }

@@ -108,7 +108,7 @@ namespace GunGame
                 return;
             }
             DBConfig statsDBConfig = dbSettings.StatsDB;
-            DBConfig onlineDBConfig = dbSettings.OnlineDB;
+            OnlineDBConfig onlineDBConfig = dbSettings.OnlineDB;
             statsManager = new(statsDBConfig, this);
             onlineManager = new(onlineDBConfig, this);
             dbQueue = new DatabaseOperationQueue(this);
@@ -128,7 +128,7 @@ namespace GunGame
                 DatabasePort = 3306,
                 Comment = "use SQLite or MySQL as Database Type"
             };
-            dbSettings.OnlineDB = new DBConfig
+            dbSettings.OnlineDB = new OnlineDBConfig
             {
                 DatabaseType = "",
                 DatabaseFilePath = "",
@@ -137,6 +137,7 @@ namespace GunGame
                 DatabaseUser = "your_mysql_username",
                 DatabasePassword = "your_mysql_password",
                 DatabasePort = 3306,
+                RecordBots = false,
                 Comment = "use MySQL only as Database Type"
             };
 
@@ -2459,6 +2460,15 @@ namespace GunGame
                     {
                         Logger.LogError($"[GunGame] *********** EventPlayerTeamHandler Error SteamId for {player.PlayerName}");
                     }
+                }
+                else if (player != null && onlineManager != null && onlineManager.OnlineReportEnable && onlineManager.config.RecordBots)
+                {
+                    if (newTeam == (int)CsTeam.Terrorist)
+                        _ = onlineManager.SavePlayerData(player, "t");
+                    else if (newTeam == (int)CsTeam.CounterTerrorist)
+                        _ = onlineManager.SavePlayerData(player, "ct");
+                    else if (newTeam == (int)CsTeam.Spectator)
+                        _ = onlineManager.SavePlayerData(player, "spectr");
                 }
 
                 AddTimer(0.5f, () =>
