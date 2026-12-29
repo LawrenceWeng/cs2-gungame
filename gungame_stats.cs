@@ -1,5 +1,9 @@
-﻿using System.Data;
+﻿using System.Collections.Concurrent;
+using System.Data;
+using System.Data.Common;
+using System.Globalization;
 using System.Text;
+using MaxMind.GeoIP2;
 using Microsoft.Data.Sqlite;
 using Dapper;
 using CounterStrikeSharp.API;
@@ -8,16 +12,24 @@ using MySqlConnector;
 using GunGame.Models;
 using GunGame.Variables;
 using Microsoft.Extensions.Logging;
-
+using CounterStrikeSharp.API.Core.Capabilities;
+ 
 namespace GunGame.Stats
 {
+    public readonly record struct GunGameTopEntry(string Name, int Wins);
+
     public class StatsManager
 	{
         private GunGame Plugin;
-        private SqliteConnection _sqliteConn = null!;
-        private MySqlConnection _mysqlConn = null!;
+//        private SqliteConnection _sqliteConn = null!;
+//        private MySqlConnection _mysqlConn = null!;
+        private bool _isDatabaseReady = false;
+        private CancellationTokenSource _cts = new CancellationTokenSource();
+        private int checkTries = 10;
         public DBConfig config = null!;
         public DatabaseType DatabaseType { get; set; }
+        private MySqlConnectionStringBuilder _builder = null!;
+        private string _dbFilePath = "";
         public bool SavingPlayer = false;
         public bool UnsuccessfulSave = false;
 		public StatsManager(DBConfig dBConfig, GunGame plugin)
@@ -26,53 +38,16 @@ namespace GunGame.Stats
             config = dBConfig;
             if (config != null)
             {
-                if (config.DatabaseType.Trim().ToLower() == "mysql") {
+                if (config.DatabaseType.Trim().ToLower() == "mysql") 
+                {
                     DatabaseType = DatabaseType.MySQL;
-                } else if (config.DatabaseType.Trim().ToLower() == "sqlite") {
-                    DatabaseType = DatabaseType.SQLite;
-                }
-                else
-                {
-                    Console.WriteLine("[GunGame_Stats] ******* StatsManager: Invalid database type specified in config file. Please check the config file and try again. Correct values are MySQL or SQLite");
-                    Plugin.Logger.LogInformation("[GunGame_Stats] ******* StatsManager: Invalid database type specified in config file. Please check the config file and try again. Correct values are MySQL or SQLite");
-                }
-                InitializeDatabaseConnection();
-            }
-            else
-            {
-                Console.WriteLine($"[GunGame_Stats] ******* StatsManager: Failed to load database configuration from");
-                Plugin.Logger.LogInformation($"[GunGame_Stats] ******* StatsManager: Failed to load database configuration from");
-            } 
-		}
-        private void InitializeDatabaseConnection()
-        {
-            if (DatabaseType == DatabaseType.SQLite)
-            {
-                try
-                {
-                    string dbFilePath = Server.GameDirectory + config.DatabaseFilePath;
-                    _sqliteConn =
-                        new SqliteConnection(
-                            $"Data Source={dbFilePath}");
-                    _sqliteConn.Open();
-                    _sqliteConn.Close();
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[GunGame_Stats - FATAL] InitializeDatabaseConnection: SQLite Database connection error: {ex.Message}");
-                    return;
-                }
-            }
-            else if (DatabaseType == DatabaseType.MySQL)
-            {
-                if (config.DatabaseHost.Length < 1 || config.DatabaseName.Length < 1 || config.DatabaseUser.Length < 1)
-                {
-                    Console.WriteLine("[GunGame_Stats] InitializeDatabaseConnection: Error in DataBase config. DatabaseHost, DatabaseName and DatabaseUser should be set. Continue without GunGame statistics");
-                    return;
-                }
-                try
-                {
-                    var builder = new MySqlConnector.MySqlConnectionStringBuilder
+                    if (config.DatabaseHost.Length < 1 || config.DatabaseName.Length < 1 || config.DatabaseUser.Length < 1)
+                    {
+                        Console.WriteLine("[GunGame_Stats] InitializeDatabaseConnection: Error in DataBase config. DatabaseHost, DatabaseName and DatabaseUser should be set. Continue without GunGame statistics");
+                        Plugin.Logger.LogInformation("[GunGame_Stats] InitializeDatabaseConnection: Error in DataBase config. DatabaseHost, DatabaseName and DatabaseUser should be set. Continue without GunGame statistics");
+                        return;
+                    }
+                    _builder = new MySqlConnectionStringBuilder
                     {
                         Server = config.DatabaseHost,
                         Database = config.DatabaseName,
@@ -80,189 +55,335 @@ namespace GunGame.Stats
                         Password = config.DatabasePassword,
                         Port = (uint)config.DatabasePort,
                     };
-                    _mysqlConn = new MySqlConnection(builder.ConnectionString);
-                    _mysqlConn.Open();
-                    _mysqlConn.Close();
-                }
-                catch (Exception ex)
+                } else if (config.DatabaseType.Trim().ToLower() == "sqlite") 
                 {
-                    Console.WriteLine($"[GunGame_Stats - FATAL] InitializeDatabaseConnection: MySQL Database connection error: {ex.Message}");
-                    return;
-
+                    DatabaseType = DatabaseType.SQLite;
+                    _dbFilePath = Server.GameDirectory + config.DatabaseFilePath;
                 }
+                else
+                {
+                    Console.WriteLine("[GunGame_Stats] ******* StatsManager: Invalid database type specified in config file. Please check the config file and try again. Correct values are MySQL or SQLite");
+                    Plugin.Logger.LogInformation("[GunGame_Stats] ******* StatsManager: Invalid database type specified in config file. Please check the config file and try again. Correct values are MySQL or SQLite");
+                }
+                _ = InitializeDatabaseConnection();
             }
             else
             {
-                Console.WriteLine("[GunGame_Stats] InitializeDatabaseConnection: Invalid database specified, using SQLite.");
+                Console.WriteLine($"[GunGame_Stats] ******* StatsManager: Failed to load database configuration");
+                Plugin.Logger.LogInformation($"[GunGame_Stats] ******* StatsManager: Failed to load database configuration");
+            } 
+		}
+        private async Task InitializeDatabaseConnection()
+        {
+            if (DatabaseType == DatabaseType.MySQL)
+            {
                 try
                 {
-                    string dbFilePath = Server.GameDirectory + config.DatabaseFilePath;
-                    _sqliteConn = new SqliteConnection($"Data Source={config.DatabaseFilePath}");
-                    _sqliteConn.Open();
-                    _sqliteConn.Close();
+                    await CheckMySQLConnectionAsync();
+                    if (!_isDatabaseReady)
+                    {
+                        if (!_cts.IsCancellationRequested && --checkTries > 0)
+                        {
+                            Server.NextFrame(() => {
+                                Plugin.Logger.LogInformation($"[GunGame_Stats] ERROR: ********* Database is not ready, try again in 5 seconds");
+                            });
+                            // Schedule the next check, using a method compatible with your environment to delay execution
+                            await Task.Delay(TimeSpan.FromSeconds(5), _cts.Token); // Using Task.Delay as an example
+                            _ = InitializeDatabaseConnection();
+                            return;
+                        }
+                        else
+                        {
+                            Server.NextFrame(() => {
+                                Plugin.Logger.LogInformation($"[GunGame_Stats] ERROR: ********* Database can't be initialised. Continue without stats");
+                            });
+                            return;
+                        }
+                    }
+                }
+                catch (TaskCanceledException)
+                {
+                    Console.WriteLine("Connection attempts canceled.");
+                    Server.NextFrame(() => {
+                        Plugin.Logger.LogInformation($"[GunGame_Stats] ERROR: ********* Connection attempts canceled.");
+                    });
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[GunGame_Stats - FATAL] InitializeDatabaseConnection: Backup SQLite Database connection error: {ex.Message}");
+                    Console.WriteLine($"An error occurred during database initialization: {ex.Message}");
+                    Server.NextFrame(() => {
+                        Plugin.Logger.LogInformation($"[GunGame_Stats] ERROR: ********* An error occurred during database initialization: {ex.Message}");
+                    });
+                    // Optionally, reschedule the connection attempt or handle the error differently
+                }
+                try
+                {
+                    using (var _mysqlConn = new MySqlConnection(_builder.ConnectionString))
+                    {
+                        _mysqlConn.Execute(@"CREATE TABLE IF NOT EXISTS `gungame_playerdata` (
+                            `id` INT NOT NULL AUTO_INCREMENT,
+                            `wins` INT NOT NULL DEFAULT '0',
+                            `authid` VARCHAR(64) NOT NULL DEFAULT '0',
+                            `name` VARCHAR(128) NOT NULL DEFAULT '0',
+                            `timestamp` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            `sound` INT NOT NULL DEFAULT '1',
+                            `countrycode` TEXT,
+                            PRIMARY KEY (`id`),
+                            UNIQUE KEY `authid_unique` (`authid`)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;");
+                        _mysqlConn.Close();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Failed to connect to the database and check if table exists: {ex.Message}");
+                    Server.NextFrame(() => {
+                        Plugin.Logger.LogInformation($"[GunGame_Stats] ERROR: ********* Failed to connect to the database and check if table exists: {ex.Message}, continue without stats.");
+                    });
                     return;
                 }
-                DatabaseType = DatabaseType.SQLite;
+                Server.NextFrame(() => {
+                    Plugin.Logger.LogInformation($"[GunGame_Stats] Initialised MySQL Database connection for stats");
+                });
             }
+            else
+            {
+                await using (var _sqliteConn = new SqliteConnection($"Data Source={_dbFilePath}"))
+                {
+                    try
+                    {
+                        await _sqliteConn.OpenAsync();
 
+                        var createTableCmd = @"CREATE TABLE IF NOT EXISTS gungame_playerdata (
+                                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                                wins INTEGER NOT NULL DEFAULT 0,
+                                                authid TEXT NOT NULL DEFAULT '0',
+                                                name TEXT NOT NULL DEFAULT '0',
+                                                timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                                                sound INTEGER NOT NULL DEFAULT 1,
+                                                countrycode TEXT,
+                                                UNIQUE (authid)
+                                            );";
+                        await using (var command = new SqliteCommand(createTableCmd, _sqliteConn))
+                        {
+                            await command.ExecuteNonQueryAsync();
+                        }
+                        
+                        _isDatabaseReady = true; // Indicate that the database is ready for use
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[GunGame_Stats - FATAL] InitializeDatabaseConnection: SQLite Database connection error: {ex.Message}");
+                        Server.NextFrame(() => {
+                            Plugin.Logger.LogError($"[GunGame_Stats - FATAL] InitializeDatabaseConnection: SQLite Database connection error: {ex.Message}");
+                        });
+                        _isDatabaseReady = false;
+                        return;
+                    }
+                }
+                DatabaseType = DatabaseType.SQLite;
+                Server.NextFrame(() => {
+                    Plugin.Logger.LogInformation($"[GunGame_Stats] ***** InitializeDatabaseConnection: SQLite - success");
+                });
+            }
+            GGVariables.Instance.StatsEnabled = true;
+            Server.NextFrame(Plugin.OnStatsDatabaseReady);
+        }
+        public async Task<bool> CheckMySQLConnectionAsync()
+        {  
             try
             {
-                if (DatabaseType == DatabaseType.SQLite) {
-                    _sqliteConn.Execute(@"CREATE TABLE IF NOT EXISTS gungame_playerdata (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        wins INTEGER NOT NULL DEFAULT 0,
-                        authid TEXT NOT NULL DEFAULT '0',
-                        name TEXT NOT NULL DEFAULT '0',
-                        timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                        sound INTEGER NOT NULL DEFAULT 1,
-                        UNIQUE (authid)
-                    );");
-                    _sqliteConn.Close();
-                }
-                else if (DatabaseType == DatabaseType.MySQL)
+                using (var conn = new MySqlConnection(_builder.ConnectionString))
                 {
-                    _mysqlConn.Execute(@"CREATE TABLE IF NOT EXISTS `gungame_playerdata` (
-                        `id` INT NOT NULL AUTO_INCREMENT,
-                        `wins` INT NOT NULL DEFAULT '0',
-                        `authid` VARCHAR(64) NOT NULL DEFAULT '0',
-                        `name` VARCHAR(128) NOT NULL DEFAULT '0',
-                        `timestamp` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                        `sound` INT NOT NULL DEFAULT '1',
-                        PRIMARY KEY (`id`),
-                        UNIQUE KEY `authid_unique` (`authid`)
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;");
-                    _mysqlConn.Close();
+                    await conn.OpenAsync();
+                    using (var cmd = new MySqlCommand("SELECT 1;", conn))
+                    {
+                        await cmd.ExecuteScalarAsync(); // Lightweight query
+                    }
                 }
-                GGVariables.Instance.StatsEnabled = true;
+                _isDatabaseReady = true;
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[GunGame_Stats - FATAL] Unable to connect to database! Continue without GunGame statistics. {ex.Message}");
+                Console.WriteLine($"Failed to connect to the database: {ex.Message}");
+                _isDatabaseReady = false;
             }
+
+            return _isDatabaseReady;
         }
         public async Task SavePlayerWin(GGPlayer player)
 		{
+            if (!_isDatabaseReady)
+            {
+                Console.WriteLine("************** Database is not ready yet. Can't save Player Wins");
+                return;
+            }
             if (player == null) return;
-
 			string safePlayerName = System.Net.WebUtility.HtmlEncode(player.PlayerName);
-            DateTime now = DateTime.Now;
             bool playerExists = false;
-            string query = "SELECT `wins`, `sound` FROM `gungame_playerdata` WHERE `authid` = @authid;";
+            string query = "SELECT `wins` FROM `gungame_playerdata` WHERE `authid` = @authid;";
             int wins = 0;
             var playerController = Utilities.GetPlayerFromSlot(player.Slot);
-            if (playerController == null || playerController.SteamID == 0)
+            if (playerController == null || !playerController.IsValid || playerController.SteamID == 0)
             {
                 Server.NextFrame(() => {
-                    player.SavedWins(false, 1); // problem with SteamID
+                    if (player != null)
+                    {
+                        player.SavedWins(false, 1); // problem with SteamID
+                        Plugin.Logger.LogError($"[GunGame_Stats] SavePlayerWin: Problem with SteamID for player slot {player.Slot}");
+                    }
                 });
                 return;
             }
 			if (DatabaseType == DatabaseType.SQLite)
             {
-                try 
+                string connectionString = $"Data Source={_dbFilePath}";
+                await using (var _sqliteConn = new SqliteConnection(connectionString))
                 {
-                    await _sqliteConn.OpenAsync();
-                    
-                    var command = new SqliteCommand(query, _sqliteConn);
-                    command.Parameters.AddWithValue("@authid", playerController.SteamID);
-                    var reader = await command.ExecuteReaderAsync();
-                    if (await reader.ReadAsync())
+                    try
                     {
-                        wins = reader.GetInt32("wins");
-                        playerExists = true;
-                    }
+                        await _sqliteConn.OpenAsync();
+                        await using (var checkCommand = new SqliteCommand(query, _sqliteConn))
+                        {
+                            checkCommand.Parameters.AddWithValue("@authid", playerController.SteamID);
+                            using (var reader = await checkCommand.ExecuteReaderAsync())
+                            {
+                                if (await reader.ReadAsync())
+                                {
+                                    wins = reader.GetInt32(0);
+                                    playerExists = true;
+                                }
+                            }
+                        }
 
-                    if (playerExists)
-                    {
-                        player.SetWins(++wins);
+                        // Update wins
+                        if (playerExists)
+                        {
+                            wins++;
+                        }
+                        else
+                        {
+                            wins = 1; // Set to 1 if the player does not exist
+                        }
+/*                        Server.NextFrame(() => {
+                            if (player != null)
+                                player.SetWins(wins);
+                        }); */
+
+                        // Insert or update player data
+                        string upsertQuery = @"
+                            INSERT INTO gungame_playerdata (wins, authid, name, timestamp) 
+                            VALUES (@wins, @SavedSteamID, @PlayerName, CURRENT_TIMESTAMP) 
+                            ON CONFLICT(authid) 
+                            DO UPDATE SET name = @PlayerName, wins = @wins, timestamp = CURRENT_TIMESTAMP;";
+
+                        await using (var upsertCommand = new SqliteCommand(upsertQuery, _sqliteConn))
+                        {
+                            upsertCommand.Parameters.AddWithValue("@wins", wins);
+                            upsertCommand.Parameters.AddWithValue("@SavedSteamID", player.SavedSteamID);
+                            upsertCommand.Parameters.AddWithValue("@PlayerName", safePlayerName);
+                            await upsertCommand.ExecuteNonQueryAsync();
+                        }
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        player.SetWins(1);
+                        Console.WriteLine($"[GunGame_Stats - FATAL] SavePlayerWin ******* An error occurred: {ex.Message}");
+                        Server.NextFrame(() => {
+                            Plugin.Logger.LogError($"[GunGame_Stats - FATAL] SavePlayerWin ******* An error occurred: {ex.Message}");
+                        });
                     }
-                    
-                    query = "INSERT INTO `gungame_playerdata` (`wins`, `authid`, `name`, `timestamp`) " +
-                    "VALUES (@wins, @SavedSteamID, @PlayerName, CURRENT_TIMESTAMP) " +
-                    "ON CONFLICT(`authid`) " +
-                    "DO UPDATE SET `name` = @PlayerName, `wins` = @wins, `timestamp` = CURRENT_TIMESTAMP;";
-                    
-                    command = new SqliteCommand(query, _sqliteConn);
-                    command.Parameters.AddWithValue("@wins", player.PlayerWins);
-                    command.Parameters.AddWithValue("@SavedSteamID", player.SavedSteamID);
-                    command.Parameters.AddWithValue("@PlayerName", safePlayerName);
-                    await command.ExecuteNonQueryAsync();
-                    Server.NextFrame(() => {
-                        player.SavedWins(true, 0);
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[GunGame_Stats - FATAL] SavePlayerWin ******* An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _sqliteConn.CloseAsync();
                 }
             }
 			else if (DatabaseType == DatabaseType.MySQL)
             {
-                try
+                DateTime now = DateTime.Now;
+                using (var _mysqlConn = new MySqlConnection(_builder.ConnectionString))
                 {
-                    await _mysqlConn.OpenAsync();
-                    var command = new MySqlCommand(query, _mysqlConn);
-                    command.Parameters.AddWithValue("@authid", player.SavedSteamID);
-                    using (var reader = await command.ExecuteReaderAsync())
+                    try
                     {
-                        if (await reader.ReadAsync())
+                        await _mysqlConn.OpenAsync();
+                        using (var command = new MySqlCommand(query, _mysqlConn))
                         {
-                            wins = reader.GetInt32("wins");
-                            playerExists = true;
+                            command.Parameters.AddWithValue("@authid", player.SavedSteamID);
+                            using (var reader = await command.ExecuteReaderAsync())
+                            {
+                                if (await reader.ReadAsync() && !reader.IsDBNull(reader.GetOrdinal("wins")))
+                                {
+                                    wins = reader.GetInt32("wins") + 1;
+                                }
+                                else
+                                {
+                                    wins = 1; // Set wins to 1 if not found
+                                }
+                            }
+                        }
+
+                        // Update or insert the player data
+                        string upsertQuery = @"
+                            INSERT INTO `gungame_playerdata` (`wins`, `authid`, `name`, `timestamp`) 
+                            VALUES (@wins, @SavedSteamID, @PlayerName, @now)
+                            ON DUPLICATE KEY UPDATE `name` = @PlayerName, `wins` = @wins, `timestamp` = @now;";
+
+                        using (var upsertCommand = new MySqlCommand(upsertQuery, _mysqlConn))
+                        {
+                            upsertCommand.Parameters.AddWithValue("@wins", wins);
+                            upsertCommand.Parameters.AddWithValue("@SavedSteamID", player.SavedSteamID);
+                            upsertCommand.Parameters.AddWithValue("@PlayerName", safePlayerName);
+                            upsertCommand.Parameters.AddWithValue("@now", now);
+                            await upsertCommand.ExecuteNonQueryAsync();
                         }
                     }
-
-                    if (playerExists)
+                    catch (Exception ex)
                     {
-                        player.SetWins(++wins);
-                    }
-                    else
-                    {
-                        player.SetWins(1);
-                    }
-
-                    query = "INSERT INTO `gungame_playerdata` (`wins`, `authid`, `name`, `timestamp`) " +
-                    "VALUES (@wins, @SavedSteamID, @PlayerName, @now) " +
-                    "ON DUPLICATE KEY UPDATE `name` = @PlayerName, `wins` = @wins, `timestamp` = @now;";
-                
-                    using (command = new MySqlCommand(query, _mysqlConn))
-                    {
-                        command.Parameters.AddWithValue("@wins", player.PlayerWins);
-                        command.Parameters.AddWithValue("@SavedSteamID", player.SavedSteamID);
-                        command.Parameters.AddWithValue("@PlayerName", safePlayerName);
-                        command.Parameters.AddWithValue("@now", now);
-                        await command.ExecuteNonQueryAsync();
+                        Console.WriteLine($"[GunGame_Stats - FATAL] SavePlayerWin ******* An error occurred: {ex.Message}");
                         Server.NextFrame(() => {
-                            player.SavedWins(true, 0);
+                            Plugin.Logger.LogError($"[GunGame_Stats - FATAL] SavePlayerWin ******* An error occurred: {ex.Message}");
                         });
                     }
                 }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[GunGame_Stats - FATAL] SavePlayerWin ******* An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _mysqlConn.CloseAsync();
-                }
+
+            }
+            if (wins != 0)
+            {
+                Console.WriteLine($"[GunGame_Stats] Saved player wins for {player.PlayerName} - {wins}");
+                Server.NextFrame(() => {
+                    if (player != null) 
+                    {
+                        player.SetWins(wins);
+                        player.SavedWins(true, 0);
+                        Plugin.Logger.LogInformation($"[GunGame_Stats] Saved player wins for {player.PlayerName} - {wins}");
+                    }
+                });
+            }
+            else
+            {
+                Console.WriteLine($"[GunGame_Stats] ***** Can't saved player wins for {player.PlayerName} - {player.PlayerWins}");
+                Server.NextFrame(() => {
+                    if (player != null) 
+                    {
+                        Plugin.Logger.LogInformation($"[GunGame_Stats] Error saving player wins for {player.PlayerName}");
+                        player.SavedWins(false, 0);
+                    }
+                });
             }
 		}
+        // Add check in main plugin if the function work
         public async Task GetPlayerWins(GGPlayer player)
         {
-//            Plugin.Logger.LogInformation($"[GunGame_Stats] Getting player wins for {player.PlayerName}");
-            int attempts = 0;
+            ulong steamId = player.SavedSteamID;
+            if (steamId == 0)
+            {
+                return;
+            }
+
+            if (!_isDatabaseReady)
+            {
+                player.ResetStatsLoadRequest(steamId);
+                Console.WriteLine("************** Database is not ready yet. Can't request Player Wins");
+                Plugin.Logger.LogError("GetPlayerWins: Database is not ready yet. Can't request Player Wins");
+                return;
+            }
+/*            int attempts = 0;
             while (SavingPlayer && attempts < 20)
             {
                 attempts++;
@@ -280,118 +401,327 @@ namespace GunGame.Stats
                             await GetPlayerWins(player);
                         });
                     });
-                    return;
+                    return false;
+                }
+            } */
+            string ipcountrycode = "";
+            if (player.IP.Length > 0)
+            {
+                string dbFilePath = Server.GameDirectory + config.GeoDatabaseFilePath;
+                if (File.Exists(dbFilePath))
+                {
+                    using var reader = new DatabaseReader(dbFilePath);
+                    if (reader != null)
+                    {
+                        try
+                        {
+                            var response = reader.Country(player.IP);
+                            if (response is not null && response.Country is not null && response.Country.IsoCode is not null)
+                            {
+                                ipcountrycode = response.Country.IsoCode.ToLower();
+                            }
+                            else
+                            {
+                                Console.WriteLine($"[GunGame_Stats]***********: No response from GeoDB for ip: {player.IP}");
+                                Server.NextFrame(() =>
+                                {
+                                    Plugin.Logger.LogError($"[GunGame_Stats] GetPlayerWins GetPlayerISOCode: No response from GeoDB for ip: {player.IP}");
+                                });
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine(ex.Message);
+                            Server.NextFrame(() =>
+                            {
+                                Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetPlayerWins GetPlayerISOCode: An error occurred: {ex.Message}");
+                            });
+                        }
+                    }
                 }
             }
-            SavingPlayer = true;
-            UnsuccessfulSave = false;
+            if (ipcountrycode.Length == 0)
+            {
+                ipcountrycode = GGVariables.Instance.ServerLanguageCode;
+            }
+//            SavingPlayer = true;
+//            UnsuccessfulSave = false;
             int wins = 0;
             int sound = 1;
+            string countrycode = "";
 
-            string query = "SELECT `wins`, `sound` FROM `gungame_playerdata` WHERE `authid` = @authid;";
+            string query = "SELECT `wins`, `sound`, `countrycode` FROM `gungame_playerdata` WHERE `authid` = @authid;";
 
             bool playerExists = false;
             if (DatabaseType == DatabaseType.SQLite)
             {
-                try
+                string connectionString = $"Data Source={_dbFilePath}";
+                await using (var _sqliteConn = new SqliteConnection(connectionString))
                 {
-                    await _sqliteConn.OpenAsync();
-                    var command = new SqliteCommand(query, _sqliteConn);
-                    command.Parameters.AddWithValue("@authid", player.SavedSteamID);
-                    var reader = await command.ExecuteReaderAsync();
-                    if (await reader.ReadAsync())
+                    try
                     {
-                        wins = reader.GetInt32("wins");
-                        sound = reader.GetInt32("sound");
-                        playerExists = true;
-                    }
-                    string insertQuery = "INSERT INTO `gungame_playerdata` (`authid`, `name`, `timestamp`) VALUES (@authid, @name, CURRENT_TIMESTAMP);";
-                    string updateQuery = "UPDATE `gungame_playerdata` SET `name` = @name, `timestamp` = CURRENT_TIMESTAMP WHERE `authid` = @authid;";
-                    string sql = playerExists ? updateQuery : insertQuery;
-                    command = new SqliteCommand(sql, _sqliteConn);
-                    command.Parameters.AddWithValue("@authid", player.SavedSteamID);
-                    command.Parameters.AddWithValue("@name", player.PlayerName);
+                        await _sqliteConn.OpenAsync();
+                        await using (var command = new SqliteCommand(query, _sqliteConn))
+                        {
+                            command.Parameters.AddWithValue("@authid", steamId);
+                            await using (var reader = await command.ExecuteReaderAsync())
+                            {
+                                if (await reader.ReadAsync())
+                                {
+                                    // Assuming wins, sound, and countrycode follow in this order in your SELECT statement
+                                    int winsIndex = reader.GetOrdinal("wins");
+                                    int soundIndex = reader.GetOrdinal("sound");
+                                    int countrycodeIndex = reader.GetOrdinal("countrycode");
 
-                    int rowsAffected = await command.ExecuteNonQueryAsync();
-                    if (rowsAffected != 1)
-                    {
-                        Console.WriteLine($"[GunGame_Stats - FATAL] ******* GetPlayerWins: Error with Database update");
+                                    wins = reader.GetInt32(winsIndex);
+                                    sound = reader.GetInt32(soundIndex);
+                                    countrycode = reader.GetString(countrycodeIndex);
+                                    playerExists = true;
+                                }
+                            }
+                        }
                     }
-                }
-                catch (Exception ex)
-                {
-                    SavingPlayer = false;
-                    Server.NextFrame(() =>
+                    catch (Exception ex)
                     {
-                        Plugin.Logger.LogInformation($"[GunGame_Stats - FATAL]******* GetPlayerWins: An error occurred: {ex.Message}");
-                    });
-                    
-                }
-                finally
-                {
-                    await _sqliteConn.CloseAsync();
+                        Server.NextFrame(() =>
+                        {
+                            Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetPlayerWins(1): An error occurred: {ex.Message}");
+                        });
+                        return;
+                    }
                 }
             }
             else if (DatabaseType == DatabaseType.MySQL)
             {
+                MySqlConnection _mysqlConn = new (_builder.ConnectionString);
                 try
                 {
                     await _mysqlConn.OpenAsync();
 
                     using (var command = new MySqlCommand(query, _mysqlConn))
                     {
-                        command.Parameters.AddWithValue("@authid", player.SavedSteamID);
+                        command.Parameters.AddWithValue("@authid", steamId);
                         using (var reader = await command.ExecuteReaderAsync())
                         {
                             if (await reader.ReadAsync())
                             {
                                 wins = reader.GetInt32("wins");
                                 sound = reader.GetInt32("sound");
+                                countrycode = reader.GetString("countrycode");
                                 playerExists = true;
                             }
-                        }
-                    }
-
-                    string sql = playerExists
-                        ? "UPDATE `gungame_playerdata` SET `name` = @name, `timestamp` = NOW() WHERE `authid` = @authid"
-                        : "INSERT INTO `gungame_playerdata` (`authid`, `name`, `timestamp`) VALUES (@authid, @name, NOW())";
-
-                    using (var command = new MySqlCommand(sql, _mysqlConn))
-                    {
-                        command.Parameters.AddWithValue("@authid", player.SavedSteamID);
-                        command.Parameters.AddWithValue("@name", player.PlayerName);
-                        int rowsAffected = await command.ExecuteNonQueryAsync();
-                        if (rowsAffected != 1)
-                        {
-                            Console.WriteLine($"[GunGame_Stats - FATAL] ****** GetPlayerWins: Error with Database update");
                         }
                     }
                 }
                 catch (Exception ex)
                 {
-                    SavingPlayer = false;
+//                    SavingPlayer = false;
                     Server.NextFrame(() =>
                     {
-                        Plugin.Logger.LogInformation($"[GunGame_Stats - FATAL]******* GetPlayerWins: An error occurred: {ex.Message}");
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetPlayerWins(1): An error occurred: {ex.Message}");
                     });
-                }
-                finally
-                {
-                    await _mysqlConn.CloseAsync();
+                    return;
                 }
             }
-            SavingPlayer = false;
+                        
+            if (DatabaseType == DatabaseType.SQLite)
+            {
+                string sql;
+                if (playerExists)
+                {
+                    if (countrycode.Length == 0)
+                    {
+                        sql = "UPDATE `gungame_playerdata` SET `name` = @name, `timestamp` = CURRENT_TIMESTAMP, `countrycode` = @countrycode WHERE `authid` = @authid;";
+                    }
+                    else
+                    {
+                        sql = "UPDATE `gungame_playerdata` SET `name` = @name, `timestamp` = CURRENT_TIMESTAMP WHERE `authid` = @authid;";
+                    }
+                }
+                else
+                {
+                    sql = "INSERT INTO `gungame_playerdata` (`authid`, `name`, `timestamp`, `countrycode`) VALUES (@authid, @name, CURRENT_TIMESTAMP, @countrycode);";
+                }
+                try
+                {        
+                    using (var _sqliteConn = new SqliteConnection ($"Data Source={_dbFilePath}"))
+                    {
+                        await _sqliteConn.OpenAsync();
+                        using (var command = new SqliteCommand(sql, _sqliteConn))
+                        {
+                            command.Parameters.AddWithValue("@authid", steamId);
+                            command.Parameters.AddWithValue("@name", player.PlayerName);
+                            command.Parameters.AddWithValue("@countrycode", ipcountrycode);
+
+                            int rowsAffected = await command.ExecuteNonQueryAsync();
+                            if (rowsAffected != 1)
+                            {
+                                Console.WriteLine($"[GunGame_Stats - FATAL] GetPlayerWins(2): Error with Database update");
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+//                    SavingPlayer = false;
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetPlayerWins(2): An error occurred: {ex.Message}");
+                    });
+                    
+                }
+            }
+            else if (DatabaseType == DatabaseType.MySQL)
+            {
+                string sql;
+                if (playerExists)
+                {
+                    if (countrycode.Length == 0)
+                    {
+                        sql = "UPDATE `gungame_playerdata` SET `name` = @name, `timestamp` = NOW(), `countrycode` = @countrycode WHERE `authid` = @authid";
+                    }
+                    else
+                    {
+                        sql = "UPDATE `gungame_playerdata` SET `name` = @name, `timestamp` = NOW() WHERE `authid` = @authid";
+                    }
+                }
+                else
+                {
+                    sql = "INSERT INTO `gungame_playerdata` (`authid`, `name`, `timestamp`, `countrycode`) VALUES (@authid, @name, NOW(), @countrycode)";
+                }
+                try
+                {
+                    using (var _mysqlConn = new MySqlConnection(_builder.ConnectionString))
+                    {
+                        await _mysqlConn.OpenAsync();
+                        using (var command = new MySqlCommand(sql, _mysqlConn))
+                        {
+                            command.Parameters.AddWithValue("@authid", steamId);
+                            command.Parameters.AddWithValue("@name", player.PlayerName);
+                            command.Parameters.AddWithValue("@countrycode", ipcountrycode);
+                            int rowsAffected = await command.ExecuteNonQueryAsync();
+                            if (rowsAffected != 1)
+                            {
+                                Console.WriteLine($"[GunGame_Stats - FATAL] ****** GetPlayerWins(2): Error with Database update");
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+//                    SavingPlayer = false;
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetPlayerWins(2): An error occurred: {ex.Message}");
+                    });
+                }
+            }
+//            SavingPlayer = false;
+            if (countrycode.Length == 0)
+            {
+                countrycode = ipcountrycode;
+            }
+            var tempCulture = new CultureInfo(countrycode);
+            
             Server.NextFrame(() =>
             {
-                player.PlayerWins = wins;
-                player.Music = sound == 1;
-//                Plugin.Logger.LogInformation($"[GunGame_Stats]******* GetPlayerWins: {player.PlayerName} wins {player.PlayerWins}, sound {sound}");
+                if (Plugin.playerManager.TryGetBySteamId(steamId, out var currentPlayer)
+                    && currentPlayer != null
+                    && currentPlayer.SavedSteamID == steamId)
+                {
+                    currentPlayer.PlayerWins = wins;
+                    currentPlayer.Music = sound == 1;
+                    currentPlayer.Culture = tempCulture;
+                    currentPlayer.SetLanguage();
+                    if (Plugin.Config.HandicapDebugLog)
+                    {
+                        Plugin.Logger.LogInformation(
+                            $"[HANDICAP DEBUG] Player statistics loaded: player={currentPlayer.PlayerName}, " +
+                            $"slot={currentPlayer.Slot}, wins={wins}.");
+                    }
+//                    Plugin.Logger.LogInformation($"[GunGame_Stats] {player.PlayerName} wins {player.PlayerWins}, sound {sound}");
+                }
+                else if (Plugin.Config.HandicapDebugLog)
+                {
+                    Plugin.Logger.LogInformation(
+                        $"[HANDICAP DEBUG] Player statistics ignored: no current session for SteamID {steamId}.");
+                }
             });
+        }
+        public async Task<bool> UpdateLanguage(GGPlayer player)
+        {
+            if (!_isDatabaseReady)
+            {
+                Console.WriteLine("************** Database is not ready yet. Try to update language later");
+                return false;
+            }
+            string updateQuery = "UPDATE `gungame_playerdata` SET `countrycode` = @countrycode WHERE `authid` = @authid;";
+            if (DatabaseType == DatabaseType.SQLite)
+            {
+                try
+                {
+                    using (var _sqliteConn = new SqliteConnection ($"Data Source={_dbFilePath}"))
+                    {
+                        await _sqliteConn.OpenAsync();
+                        using (var command = new SqliteCommand(updateQuery, _sqliteConn))
+                        {
+                            command.Parameters.AddWithValue("@authid", player.SavedSteamID);
+                            command.Parameters.AddWithValue("@countrycode", player.Culture.Name);
+                        
+                            int rowsAffected = await command.ExecuteNonQueryAsync();
+                            if (rowsAffected != 1)
+                            {
+                                Console.WriteLine($"[GunGame_Stats - FATAL] UpdateLanguage ********* Error with Database update");
+                                return false;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[GunGame_Stats - FATAL] UpdateLanguage ******* An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] UpdateLanguage: An error occurred: {ex.Message}");
+                    });
+                    return false;
+                }
+            }
+            else if (DatabaseType == DatabaseType.MySQL)
+            {
+                try
+                {
+                    using (var _mysqlConn = new MySqlConnection(_builder.ConnectionString))
+                    {
+                        await _mysqlConn.OpenAsync();
+                        using (var command = new MySqlCommand(updateQuery, _mysqlConn))
+                        {
+                            command.Parameters.AddWithValue("@authid", player.SavedSteamID);
+                            command.Parameters.AddWithValue("@countrycode", player.Culture.Name);
+                            await command.ExecuteNonQueryAsync();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[GunGame_Stats - FATAL] UpdateLanguage ******* An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] UpdateLanguage: An error occurred: {ex.Message}");
+                    });
+                    return false;
+                }
+            }
+            return true;
         }
         public async Task<int> GetPlayerRank(string authid)
         {
+            if (!_isDatabaseReady)
+            {
+                Console.WriteLine("************** Database is not ready yet. Try to request Rank later");
+                return -1;
+            }
             int rank = 0;
-
             if (DatabaseType == DatabaseType.SQLite)
             {
                 string query = @"
@@ -404,41 +734,13 @@ namespace GunGame.Stats
                 WHERE authid = @authid;";
                 try
                 {
-                    await _sqliteConn.OpenAsync();
-                    var command = new SqliteCommand(query, _sqliteConn);
-                    command.Parameters.AddWithValue("@authid", authid);
-                
-                    var reader = await command.ExecuteReaderAsync();
-                    if (await reader.ReadAsync())
+                    using (var _sqliteConn = new SqliteConnection ($"Data Source={_dbFilePath}"))
                     {
-                        rank = reader.GetInt32("rank");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[GunGame_Stats - FATAL]******* GetPlayerRank: An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _sqliteConn.CloseAsync();
-                }
-            }
-            else if (DatabaseType == DatabaseType.MySQL)
-            {
-                string query = @"SELECT 
-                    (SELECT COUNT(*) FROM `gungame_playerdata` as g2 WHERE g2.wins > g1.wins) + 1 as rank
-                    FROM `gungame_playerdata` as g1
-                    WHERE authid = @authid;";
-                try
-                {
-                    await _mysqlConn.OpenAsync();
-
-                    using (var command = new MySqlCommand(query, _mysqlConn))
-                    {
-                        command.Parameters.AddWithValue("@authid", authid);
-
-                        using (var reader = await command.ExecuteReaderAsync())
+                        await _sqliteConn.OpenAsync();
+                        using (var command = new SqliteCommand(query, _sqliteConn))
                         {
+                            command.Parameters.AddWithValue("@authid", authid);
+                            var reader = await command.ExecuteReaderAsync();
                             if (await reader.ReadAsync())
                             {
                                 rank = reader.GetInt32("rank");
@@ -449,16 +751,57 @@ namespace GunGame.Stats
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[GunGame_Stats - FATAL]******* GetPlayerRank: An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetPlayerRank: An error occurred: {ex.Message}");
+                    });
                 }
-                finally
+            }
+            else if (DatabaseType == DatabaseType.MySQL)
+            {
+                string query = @"SELECT 
+                    (SELECT COUNT(*) FROM `gungame_playerdata` as g2 WHERE g2.wins > g1.wins) + 1 as rank
+                    FROM `gungame_playerdata` as g1
+                    WHERE authid = @authid;";
+                try
                 {
-                    await _mysqlConn.CloseAsync();
+                    using (var _mysqlConn = new MySqlConnection(_builder.ConnectionString))
+                    {
+                        await _mysqlConn.OpenAsync();
+
+                        using (var command = new MySqlCommand(query, _mysqlConn))
+                        {
+                            command.Parameters.AddWithValue("@authid", authid);
+
+                            using (var reader = await command.ExecuteReaderAsync())
+                            {
+                                if (await reader.ReadAsync())
+                                {
+                                    rank = reader.GetInt32("rank");
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[GunGame_Stats - FATAL]******* GetPlayerRank: An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetPlayerRank: An error occurred: {ex.Message}");
+                    });
                 }
             }
             return rank;
         }
+        // *********** add check to the main plugin if the returned result valid
         public async Task<int> GetNumberOfWinners()
         {
+            if (!_isDatabaseReady)
+            {
+                Console.WriteLine("************** Database is not ready yet. Try to request Winners later");
+                return -1;
+            }
             int count = 0;
             string query = "SELECT COUNT(*) FROM `gungame_playerdata` WHERE `wins` > 0;";
 
@@ -466,52 +809,64 @@ namespace GunGame.Stats
             {
                 try
                 {
-                    await _sqliteConn.OpenAsync();
-                    var command = new SqliteCommand(query, _sqliteConn);
-                
-                    var result = await command.ExecuteScalarAsync();
-                    if (result != null)
+                    using (var _sqliteConn = new SqliteConnection ($"Data Source={_dbFilePath}"))
                     {
-                        count = Convert.ToInt32(result);
+                        await _sqliteConn.OpenAsync();
+                        using (var command = new SqliteCommand(query, _sqliteConn))
+                        {
+                            var result = await command.ExecuteScalarAsync();
+                            if (result != null)
+                            {
+                                count = Convert.ToInt32(result);
+                            }
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[GunGame_Stats - FATAL] GetNumberOfWinners ******* An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _sqliteConn.CloseAsync();
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetNumberOfWinners: An error occurred: {ex.Message}");
+                    });
                 }
             }
             else if (DatabaseType == DatabaseType.MySQL)
             {
                 try
                 {
-                    await _mysqlConn.OpenAsync();
-
-                    using (var command = new MySqlCommand(query, _mysqlConn))
+                    using (var _mysqlConn = new MySqlConnection(_builder.ConnectionString))
                     {
-                        var result = await command.ExecuteScalarAsync();
-                        if (result != null && result != DBNull.Value)
+                        await _mysqlConn.OpenAsync();
+
+                        using (var command = new MySqlCommand(query, _mysqlConn))
                         {
-                            count = Convert.ToInt32(result);
+                            var result = await command.ExecuteScalarAsync();
+                            if (result != null && result != DBNull.Value)
+                            {
+                                count = Convert.ToInt32(result);
+                            }
                         }
                     }
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[GunGame_Stats - FATAL] GetNumberOfWinners: ******** An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _mysqlConn.CloseAsync();
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetNumberOfWinners: An error occurred: {ex.Message}");
+                    });
                 }
             }
             return count;
         }
         public async Task<int> GetWinsOfLowestTopPlayer(int HandicapTopRank)
         {
+            if (!_isDatabaseReady)
+            {
+                Console.WriteLine("*********** Database is not ready yet. Try to request Wins later");
+                return 0;
+            }
             int wins = 0;
             string query = @"
                 SELECT `wins` FROM `gungame_playerdata`
@@ -522,55 +877,67 @@ namespace GunGame.Stats
             {
                 try
                 {
-                    await _sqliteConn.OpenAsync();
-                    var command = new SqliteCommand(query, _sqliteConn);
-                    command.Parameters.AddWithValue("@HandicapTopRank", HandicapTopRank-1);
-                
-                    var result = await command.ExecuteScalarAsync();
-                    if (result != null)
+                    using (var _sqliteConn = new SqliteConnection ($"Data Source={_dbFilePath}"))
                     {
-                        wins = Convert.ToInt32(result);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[GunGame_Stats - FATAL] GetWinsOfLowestTopPlayer ******* An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _sqliteConn.CloseAsync();
-                }
-            }
-            else if (DatabaseType == DatabaseType.MySQL)
-            {
-                try
-                {
-                    await _mysqlConn.OpenAsync();
-
-                    using (var command = new MySqlCommand(query, _mysqlConn))
-                    {
-                        command.Parameters.AddWithValue("@HandicapTopRank", HandicapTopRank-1);
-
-                        var result = await command.ExecuteScalarAsync();
-                        if (result != null && result != DBNull.Value)
+                        await _sqliteConn.OpenAsync();
+                        using (var command = new SqliteCommand(query, _sqliteConn))
                         {
-                            wins = Convert.ToInt32(result);
+                            command.Parameters.AddWithValue("@HandicapTopRank", HandicapTopRank-1);
+                
+                            var result = await command.ExecuteScalarAsync();
+                            if (result != null)
+                            {
+                                wins = Convert.ToInt32(result);
+                            }
                         }
                     }
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[GunGame_Stats - FATAL] GetWinsOfLowestTopPlayer ******* An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetWinsOfLowestTopPlayer: An error occurred: {ex.Message}");
+                    });
                 }
-                finally
+            }
+            else if (DatabaseType == DatabaseType.MySQL)
+            {
+                try
                 {
-                    await _mysqlConn.CloseAsync();
+                    using (var _mysqlConn = new MySqlConnection(_builder.ConnectionString))
+                    {
+                        await _mysqlConn.OpenAsync();
+                        using (var command = new MySqlCommand(query, _mysqlConn))
+                        {
+                            command.Parameters.AddWithValue("@HandicapTopRank", HandicapTopRank-1);
+
+                            var result = await command.ExecuteScalarAsync();
+                            if (result != null && result != DBNull.Value)
+                            {
+                                wins = Convert.ToInt32(result);
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[GunGame_Stats - FATAL] GetWinsOfLowestTopPlayer ******* An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetWinsOfLowestTopPlayer: An error occurred: {ex.Message}");
+                    });
                 }
             }
             return wins;
         }
-        public async Task<Dictionary<string, int>> GetTopPlayers(int HandicapTopRank = 21)
+        public async Task<Dictionary<string, int>> GetTopPlayers(int HandicapTopRank = 19)
         {
+            if (!_isDatabaseReady)
+            {
+                Console.WriteLine("*********** Database is not ready yet. Try to request TopPlayers later");
+                return new Dictionary<string, int>();
+            }
             var topPlayers = new Dictionary<string, int>();
             string query = @"
                 SELECT `name`, `wins` FROM `gungame_playerdata`
@@ -581,48 +948,22 @@ namespace GunGame.Stats
             {
                 try
                 {
-                    await _sqliteConn.OpenAsync();
-                    var command = new SqliteCommand(query, _sqliteConn);
-                    command.Parameters.AddWithValue("@HandicapTopRank", HandicapTopRank);
-                
-                    var reader = await command.ExecuteReaderAsync();
-                    while (await reader.ReadAsync())
+                    using (var _sqliteConn = new SqliteConnection ($"Data Source={_dbFilePath}"))
                     {
-                        string name = reader.GetString("name");
-                        int wins = reader.GetInt32("wins");
-                        Console.WriteLine($"{name} {wins}");
-                        if (wins != 0)
-                            topPlayers[name] = wins;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[GunGame_Stats - FATAL] GetTopPlayers ******* An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _sqliteConn.CloseAsync();
-                }
-            }
-            else if (DatabaseType == DatabaseType.MySQL)
-            {
-                try
-                {
-                    await _mysqlConn.OpenAsync();
-
-                    using (var command = new MySqlCommand(query, _mysqlConn))
-                    {
-                        command.Parameters.AddWithValue("@HandicapTopRank", HandicapTopRank);
-
-                        using (var reader = await command.ExecuteReaderAsync())
+                        await _sqliteConn.OpenAsync();
+                        using (var command = new SqliteCommand(query, _sqliteConn))
                         {
-                            while (await reader.ReadAsync())
+                            command.Parameters.AddWithValue("@HandicapTopRank", HandicapTopRank);
+                
+                            using (var reader = await command.ExecuteReaderAsync())
                             {
-                                string name = reader.GetString(reader.GetOrdinal("name"));
-                                int wins = reader.GetInt32(reader.GetOrdinal("wins"));
-                                if (wins != 0)
+                                while (await reader.ReadAsync())
                                 {
-                                    topPlayers[name] = wins;
+                                    string name = reader.GetString("name");
+                                    int wins = reader.GetInt32("wins");
+                                    Console.WriteLine($"{name} {wins}");
+                                    if (wins != 0)
+                                        topPlayers[name] = wins;
                                 }
                             }
                         }
@@ -631,16 +972,102 @@ namespace GunGame.Stats
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[GunGame_Stats - FATAL] GetTopPlayers ******* An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetTopPlayers: An error occurred: {ex.Message}");
+                    });
                 }
-                finally
+            }
+            else if (DatabaseType == DatabaseType.MySQL)
+            {
+                try
                 {
-                    await _mysqlConn.CloseAsync();
+                    using (var _mysqlConn = new MySqlConnection (_builder.ConnectionString))
+                    {
+                        await _mysqlConn.OpenAsync();
+
+                        using (var command = new MySqlCommand(query, _mysqlConn))
+                        {
+                            command.Parameters.AddWithValue("@HandicapTopRank", HandicapTopRank);
+
+                            using (var reader = await command.ExecuteReaderAsync())
+                            {
+                                while (await reader.ReadAsync())
+                                {
+                                    string name = reader.GetString(reader.GetOrdinal("name"));
+                                    int wins = reader.GetInt32(reader.GetOrdinal("wins"));
+                                    if (wins != 0)
+                                    {
+                                        topPlayers[name] = wins;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[GunGame_Stats - FATAL] GetTopPlayers ******* An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] GetTopPlayers: An error occurred: {ex.Message}");
+                    });
                 }
             }
             return topPlayers;
         }
-        public async Task ToggleSound(GGPlayer player)
+        public async Task<IReadOnlyList<GunGameTopEntry>?> GetPanoramaTopPlayers(int limit)
         {
+            if (!_isDatabaseReady)
+                return null;
+
+            DbConnection? connection = DatabaseType switch
+            {
+                DatabaseType.SQLite => new SqliteConnection($"Data Source={_dbFilePath}"),
+                DatabaseType.MySQL => new MySqlConnection(_builder.ConnectionString),
+                _ => null
+            };
+            if (connection == null)
+                return null;
+
+            await using (connection)
+            {
+                try
+                {
+                    await connection.OpenAsync();
+                    await using var command = connection.CreateCommand();
+                    command.CommandText = """
+                        SELECT name, wins FROM gungame_playerdata
+                        WHERE wins > 0
+                        ORDER BY wins DESC, authid ASC
+                        LIMIT @limit;
+                        """;
+                    var parameter = command.CreateParameter();
+                    parameter.ParameterName = "@limit";
+                    parameter.Value = limit;
+                    command.Parameters.Add(parameter);
+
+                    var entries = new List<GunGameTopEntry>(limit);
+                    await using var reader = await command.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
+                        entries.Add(new GunGameTopEntry(reader.GetString(0), reader.GetInt32(1)));
+                    return entries;
+                }
+                catch (Exception ex)
+                {
+                    Server.NextFrame(() => Plugin.Logger.LogError(ex, "Could not read the GunGame Panorama leaderboard."));
+                    return null;
+                }
+            }
+        }
+
+        public async Task<bool> ToggleSound(GGPlayer player)
+        {
+            if (!_isDatabaseReady)
+            {
+                Console.WriteLine("********* Database is not ready yet. Try to toggle sound later");
+                return false;
+            }
             int sound = -1;
 
             string query = "SELECT `sound` FROM `gungame_playerdata` WHERE `authid` = @authid;";
@@ -648,38 +1075,57 @@ namespace GunGame.Stats
 
             if (DatabaseType == DatabaseType.SQLite)
             {
-                try
+                await using (var _sqliteConn = new SqliteConnection($"Data Source={_dbFilePath}"))
                 {
-                    await _sqliteConn.OpenAsync();
-                    var command = new SqliteCommand(query, _sqliteConn);
-                    command.Parameters.AddWithValue("@authid", player.SavedSteamID);
-                    var reader = await command.ExecuteReaderAsync();
-                    if (await reader.ReadAsync())
+                    try
                     {
-                        sound = reader.GetInt32("sound");
+                        await _sqliteConn.OpenAsync();
+                        
+                        await using (var command = new SqliteCommand(query, _sqliteConn))
+                        {
+                            command.Parameters.AddWithValue("@authid", player.SavedSteamID);
+                            await using (var reader = await command.ExecuteReaderAsync())
+                            {
+                                if (await reader.ReadAsync())
+                                {
+                                    // Use GetOrdinal to find the column index and use it to retrieve the value
+                                    int soundIndex = reader.GetOrdinal("sound");
+                                    sound = reader.GetInt32(soundIndex);
+                                }
+                            }
+                        }
+                        
+                        await using (var updateCommand = new SqliteCommand(updateQuery, _sqliteConn))
+                        {
+                            updateCommand.Parameters.AddWithValue("@authid", player.SavedSteamID);
+                            updateCommand.Parameters.AddWithValue("@sound", sound == 0 ? 1 : 0);
+                            
+                            int rowsAffected = await updateCommand.ExecuteNonQueryAsync();
+                            if (rowsAffected != 1)
+                            {
+                                Console.WriteLine($"[GunGame_Stats - FATAL] ToggleSound ********* Error with Database update");
+                                Server.NextFrame(() =>
+                                {
+                                    Plugin.Logger.LogError($"[GunGame_Stats - FATAL] ToggleSound: Error with Database update for slot {player.Slot}");
+                                });
+                                return false; // Ensure the return type of your method is correct
+                            }
+                        }
                     }
-                    
-                    command = new SqliteCommand(updateQuery, _sqliteConn);
-                    command.Parameters.AddWithValue("@authid", player.SavedSteamID);
-                    command.Parameters.AddWithValue("@sound", sound == 0 ? 1 : 0);
-                
-                    int rowsAffected = await command.ExecuteNonQueryAsync();
-                    if (rowsAffected != 1)
+                    catch (Exception ex)
                     {
-                        Console.WriteLine($"[GunGame_Stats - FATAL] ToggleSound ********* Error with Database update");
+                        Console.WriteLine($"[GunGame_Stats - FATAL] ToggleSound ******* An error occurred: {ex.Message}");
+                        Server.NextFrame(() =>
+                        {
+                            Plugin.Logger.LogError($"[GunGame_Stats - FATAL] ToggleSound: An error occurred: {ex.Message}");
+                        });
+                        return false; // Ensure the return type of your method is correct
                     }
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[GunGame_Stats - FATAL] ToggleSound ******* An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _sqliteConn.CloseAsync();
                 }
             }
             else if (DatabaseType == DatabaseType.MySQL)
             {
+                MySqlConnection _mysqlConn = new (_builder.ConnectionString);
                 try
                 {
                     await _mysqlConn.OpenAsync();
@@ -705,10 +1151,16 @@ namespace GunGame.Stats
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[GunGame_Stats - FATAL] ToggleSound ******* An error occurred: {ex.Message}");
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] ToggleSound: An error occurred: {ex.Message}");
+                    });
+                    return false;
                 }
                 finally
                 {
-                    await _mysqlConn.CloseAsync();
+                    if (_mysqlConn.State != System.Data.ConnectionState.Closed)
+                        await _mysqlConn.CloseAsync();
                 }
             }
 
@@ -719,44 +1171,59 @@ namespace GunGame.Stats
                     player.SetSound(sound == 0);
                 });
             }
+            return true;
         }
         public async Task ResetStats()
         {
+            if (!_isDatabaseReady)
+            {
+                Console.WriteLine("*********** Database is not ready yet. Try to reset stats later");
+                return;
+            }
             string updateQuery = "UPDATE `gungame_playerdata` SET `wins` = 0;";
 
             if (DatabaseType == DatabaseType.SQLite)
             {
                 try
                 {
-                    await _sqliteConn.OpenAsync();
-                    var command = new SqliteCommand(updateQuery, _sqliteConn);
-                
-                    await command.ExecuteNonQueryAsync();
+                    using (var _sqliteConn = new SqliteConnection ($"Data Source={_dbFilePath}"))
+                    {
+                        await _sqliteConn.OpenAsync();
+                        using (var command = new SqliteCommand(updateQuery, _sqliteConn))
+                        {
+                            await command.ExecuteNonQueryAsync();
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[GunGame_Stats - FATAL] ResetStats ******* An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _sqliteConn.CloseAsync();
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] ResetStats: An error occurred: {ex.Message}");
+                    });
                 }
             }
             else if (DatabaseType == DatabaseType.MySQL)
             {
-                await _mysqlConn.OpenAsync();
-                var command = new MySqlCommand(updateQuery, _mysqlConn);
                 try
                 {
-                    await command.ExecuteNonQueryAsync();
+                    using (var _mysqlConn = new MySqlConnection(_builder.ConnectionString))
+                    {
+                        await _mysqlConn.OpenAsync();
+                        using (var command = new MySqlCommand(updateQuery, _mysqlConn))
+                        {
+                            await command.ExecuteNonQueryAsync();
+                        }
+                    } // Connection is closed here when it goes out of the using block's scope
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[GunGame_Stats - FATAL] ResetStats ******* An error occurred: {ex.Message}");
-                }
-                finally
-                {
-                    await _mysqlConn.CloseAsync();
+                    Server.NextFrame(() =>
+                    {
+                        Plugin.Logger.LogError($"[GunGame_Stats - FATAL] ResetStats: An error occurred: {ex.Message}");
+                    });
                 }
             }
         }
@@ -765,5 +1232,67 @@ namespace GunGame.Stats
     {
         SQLite,
         MySQL
+    }
+    public class DatabaseOperationQueue
+    {
+        private readonly ConcurrentQueue<Func<Task>> _operationsQueue = new();
+        private readonly SemaphoreSlim _signal = new(0);
+        private readonly Task _worker;
+        private int _running = 1;
+        private readonly GunGame Plugin;
+        public DatabaseOperationQueue(GunGame plugin)
+        {
+            Plugin = plugin;
+            // Start the worker task
+            _worker = Task.Run(ProcessQueueAsync);
+        }
+
+        public void EnqueueOperation(Func<Task> operation)
+        {
+            if (Volatile.Read(ref _running) == 0)
+            {
+                return;
+            }
+
+            _operationsQueue.Enqueue(operation);
+            if (Volatile.Read(ref _running) != 0)
+            {
+                _signal.Release();
+            }
+        }
+
+        private async Task ProcessQueueAsync()
+        {
+            while (Volatile.Read(ref _running) != 0)
+            {
+                await _signal.WaitAsync();
+
+                if (Volatile.Read(ref _running) == 0)
+                {
+                    break;
+                }
+
+                if (_operationsQueue.TryDequeue(out Func<Task>? operation) && operation != null)
+                {
+                    try
+                    {
+                        Task operationTask = await Server.NextFrameAsync(operation);
+                        await operationTask;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"Database operation failed: {ex}");
+                        Plugin.Logger.LogError(ex, "ProcessQueueAsync: Database operation failed");
+                    }
+                }
+            }
+        }
+        public void Stop()
+        {
+            if (Interlocked.Exchange(ref _running, 0) == 1)
+            {
+                _signal.Release(); // Ensure the worker can exit if it is waiting.
+            }
+        }
     }
 }

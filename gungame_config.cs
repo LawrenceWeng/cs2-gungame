@@ -4,10 +4,34 @@ using GunGame.Models;
 
 namespace GunGame;
 
-public class GGConfig : BasePluginConfig
+public class GGConfig
 {
     [JsonPropertyName("IsPluginEnabled")]
     public bool IsPluginEnabled { get; set; } = true;
+
+    [JsonPropertyName("RespawnWhenGunGameModeDisabled")]
+    public bool RespawnWhenGunGameModeDisabled { get; set; } = true;
+
+    [JsonPropertyName("AllowKickNotConfirmedSteamID")]
+    public bool AllowKickNotConfirmedSteamID { get; set; } = true;
+    /* Random Respawn type 0 - disabled, 1 - T only, 2 - CT only, 3 - Both teams, 4 - Deathmatch spawns, 5 - Random NavMesh spawn across the whole map */
+    [JsonPropertyName("RespawnByPlugin")]
+    public int RespawnByPlugin { get; set; } = 0;
+    [JsonPropertyName("SpawnProtectionMode")]
+    public int SpawnProtectionMode { get; set; } = 3;
+
+    [JsonPropertyName("SpawnProtectionTimeMode")]
+    public int SpawnProtectionTimeMode { get; set; } = 1;
+
+    [JsonPropertyName("SpawnProtectionTimes")]
+    public float[] SpawnProtectionTimes { get; set; } = [2.1f, 1.9f, 1.7f, 1.5f];
+
+    [JsonPropertyName("SpawnProtectionRadius")]
+    public float SpawnProtectionRadius { get; set; } = 144;
+
+    [JsonPropertyName("SpawnProtectionFixedTime")]
+    public float SpawnProtectionFixedTime { get; set; } = 5;
+
     /* Remove objectives from map. 0 = Disabled, 1 = BOMB, 2 = HOSTAGE, 3 = BOTH*/
     [JsonPropertyName("RemoveObjectives")]
     public int RemoveObjectives { get; set; } = 3;
@@ -108,8 +132,9 @@ public class GGConfig : BasePluginConfig
     /**
     * Prohibit to shoot and then knife
     * 
-    * true - Player will loose a level for shoot and knife
+    * true - Human player will loose a level for shoot and knife against any player, including bots
     * false - ignore
+    * Bot attackers are excluded from this restriction.
     */
     [JsonPropertyName("ShootKnifeBlock")]
     public bool ShootKnifeBlock { get; set; } = true;
@@ -147,7 +172,7 @@ public class GGConfig : BasePluginConfig
     [JsonPropertyName("KnifeProHE")]
     public bool KnifeProHE { get; set; } = false;
 
-    /* Sound confirmation someone on the nade level */
+    /* Sound confirmation someone on the knife level */
     [JsonPropertyName("KnifeInfoSound")]
     public string KnifeInfoSound { get; set; } = "sounds/ui/deathmatch_kill_bonus.wav";
 
@@ -209,6 +234,11 @@ public class GGConfig : BasePluginConfig
     /*Sound on Multilevel bonus */
     [JsonPropertyName("MultiLevelSound")]
     public string MultiLevelSound { get; set; } = "sounds/training/highscore.wav";
+
+    /* 3D SoundEvent played from the player's position after a verified random NavMesh spawn.
+       Empty string disables the spawn sound. */
+    [JsonPropertyName("SpawnSound")]
+    public string SpawnSound { get; set; } = "Player.Respawn";
     
     /**
     * Level down players if they use the "kill" command
@@ -276,9 +306,9 @@ public class GGConfig : BasePluginConfig
     [JsonPropertyName("NumberOfNades")]
     public int NumberOfNades { get; set; } = 1;
     
-    /* Show levels in scoreboard */
+    /* Show levels in scoreboard: 0 - disabled, 1 - replace kills, 2 - deaths, 3 - assists, 4 - score */
     [JsonPropertyName("LevelsInScoreboard")]
-    public bool LevelsInScoreboard { get; set; } = false;
+    public int LevelsInScoreboard { get; set; } = 4;
 
     /* Give player armor and helmet  on spawn */
     [JsonPropertyName("ArmorKevlarHelmet")]
@@ -302,12 +332,29 @@ public class GGConfig : BasePluginConfig
     [JsonPropertyName("ShowSpawnMsgInHintBox")]
     public bool ShowSpawnMsgInHintBox { get; set; } = true;
 
+    [JsonPropertyName("UsePanoramaNotifications")]
+    public bool UsePanoramaNotifications { get; set; }
+
+    // 0: automatic, 1: chat, 2: centre, 3: Panorama when enabled.
+    [JsonPropertyName("SpawnMessageMode")]
+    public int SpawnMessageMode { get; set; }
+
+    internal bool TryPanoramaSpawnMessage => UsePanoramaNotifications && SpawnMessageMode is not (1 or 2);
+
+    internal bool SpawnMessageInCentre => SpawnMessageMode == 2 ||
+        (SpawnMessageMode != 1 && !ShowSpawnMsgInHintBox);
+
+    internal int GetWinnerMessageMode(bool panoramaShown) =>
+        WinnerMessage == 5 && (!UsePanoramaNotifications || !panoramaShown) ? 3 : WinnerMessage;
+
     /**
-    * Show leader level info in hint box 
-    * (requires "ShowSpawnMsgInHintBox" to be "1")
+    * Show the leader's position in spawn messages and the Panorama progress panel.
     */
     [JsonPropertyName("ShowLeaderInHintBox")]
     public bool ShowLeaderInHintBox { get; set; } = true;
+
+    [JsonPropertyName("LeaderDebug")]
+    public bool LeaderDebug { get; set; } = false;
 /*    
     public int? g_Cfg_ScoreboardClearDeaths { get; set; }
     public int[]? g_Cfg_RandomWeaponReservLevels { get; set; } */
@@ -369,6 +416,9 @@ public class GGConfig : BasePluginConfig
     [JsonPropertyName("HandicapUpdate")]
     public float HandicapUpdate { get; set; } = 150;
 
+    [JsonPropertyName("HandicapDebugLog")]
+    public bool HandicapDebugLog { get; set; } = false;
+
     /* Substract handicap level by this value */
     [JsonPropertyName("HandicapLevelSubstract")]
     public int HandicapLevelSubstract { get; set; } = 1;
@@ -378,7 +428,7 @@ public class GGConfig : BasePluginConfig
     * Dont give handicap level to bots too.
     */
     [JsonPropertyName("HandicapSkipBots")]
-    public bool HandicapSkipBots { get; set; } = true;
+    public bool HandicapSkipBots { get; set; } = false;
 
     /**
     * Maximum level that handicap can give.
@@ -438,7 +488,6 @@ public class GGConfig : BasePluginConfig
     /* Friendy fire change status sound confirmation  */
     [JsonPropertyName("FriendlyFireInfoSound")]
     public string FriendlyFireInfoSound { get; set; } = "sounds/ui/item_drop5_legendary.wav";
-
 
     /**
     * Block weapon switch if you get next hegrenade 
@@ -573,6 +622,20 @@ public class GGConfig : BasePluginConfig
     public bool WinnerFreezePlayers { get; set; } = true;
 
     /**
+    * Print Winner and Looser after win.
+    *
+    * Options:
+    *      0 - Don't print.
+    *      1 - Print in Chat.
+    *      2 - Print in Centre.
+    *      3 - Print in CentreHtml.
+    *      4 - Show an instructor hint.
+    *      5 - Show the Panorama result when enabled, otherwise use CentreHtml.
+    */
+    [JsonPropertyName("WinnerMessage")]
+    public int WinnerMessage { get; set; } = 3;
+
+    /**
     * Switch weapon without delays when player changes weapon by himself.
     *
     * SDK Hooks (sdkhooks) is required to use this option.
@@ -660,6 +723,10 @@ public class GGConfig : BasePluginConfig
     [JsonPropertyName("DontAddWinsOnBot")]
     public bool DontAddWinsOnBot { get; set; } = false;
 
+    /* True if sounds organised in soundevents. So soundevents names should be set in corresponded parameters */
+    [JsonPropertyName("UseSoundEvents")]
+    public bool UseSoundEvents { get; set; } = false;
+
     /* List of sounds after we have the Winner  */
     [JsonPropertyName("WinnerSound")]
     public List<string> WinnerSound { get; set; } = new List<string>
@@ -678,6 +745,9 @@ public class GGConfig : BasePluginConfig
         "sounds/music/hotlinemiami_01/startaction_01.mp3",
         "sounds/music/ianhultquist_01/startaction_03.mp3"
     };
+    [JsonPropertyName("WinnerSoundEvent")]
+    public string WinnerSoundEvent { get; set; } = "winner.event";
+    /* Sound played to a player when he lost a level  */
     [JsonPropertyName("LevelDownSound")]
     public string LevelDownSound { get; set; } = "sounds/ui/armsrace_demoted.wav";
 
@@ -707,6 +777,8 @@ public class GGConfig : BasePluginConfig
         "sounds/vo/agents/seal_fem/af1_sees_friend_killed_06.wav",
         "sounds/vo/agents/swat_fem/sees_friend_killed_04.wav"
     };
+    [JsonPropertyName("TeamKillSoundEvent")]
+    public string TeamKillSoundEvent { get; set; } = "teamkill.event";
 
     /* List of sounds for everyone when someone stole a level by knife */
     [JsonPropertyName("KnifeStealSound")]
@@ -717,4 +789,14 @@ public class GGConfig : BasePluginConfig
         "sounds/vo/commander/commander_comment_09.wav",
         "sounds/vo/commander/commander_comment_14.wav"
     };
+    [JsonPropertyName("KnifeStealSoundEvent")]
+    public string KnifeStealSoundEvent { get; set; } = "knifesteal.event";
+
+    /* Sound for everyone when someone killed my Molotov and stole a level */
+    [JsonPropertyName("MolotovKillSound")]
+    public string MolotovKillSound { get; set; } = "gungame/gori.mp3";
+    
+    [JsonPropertyName("SpawnDistance")]
+    public double SpawnDistance { get; set; } = 100.0;
+
 }

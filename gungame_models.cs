@@ -7,7 +7,9 @@ using System.Text;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
+using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Modules.Utils;
+using CounterStrikeSharp.API.Modules.Memory;
 
 namespace GunGame.Models
 {
@@ -15,10 +17,14 @@ namespace GunGame.Models
     {
         public const int MaxPlayers = 64;
     }
+    public interface IEventSubscriber
+    {
+        void UnSubscribeEvents();
+    }
     public class DatabaseSettings
     {
         public DBConfig StatsDB { get; set; } = null!;
-        public DBConfig OnlineDB { get; set; }  = null!;
+        public OnlineDBConfig OnlineDB { get; set; }  = null!;
     }
     public class DBConfig
     {
@@ -26,6 +32,8 @@ namespace GunGame.Models
         public string DatabaseType { get; set; } = "";
         [JsonPropertyName("DatabaseFilePath")]
         public string DatabaseFilePath { get; set; } = "";
+        [JsonPropertyName("GeoDatabaseFilePath")]
+        public string GeoDatabaseFilePath { get; set; } = "";
         [JsonPropertyName("DatabaseHost")]
         public string DatabaseHost { get; set; } = "";
         [JsonPropertyName("DatabasePort")]
@@ -38,6 +46,11 @@ namespace GunGame.Models
         public string DatabaseName { get; set; } = "";
         [JsonPropertyName("Comment")]
         public string Comment { get; set; } = "";
+    }
+    public class OnlineDBConfig : DBConfig
+    {
+        [JsonPropertyName("RecordBots")]
+        public bool RecordBots { get; set; } = false;
     }
     public class WeaponInfo
     {
@@ -54,7 +67,6 @@ namespace GunGame.Models
         [JsonPropertyName("fullname")]
         public string FullName { get; set; } = "";
     }
-
     public class SpecialWeaponInfo
     {
         public int Knife { get; set; } = 0;
@@ -72,42 +84,36 @@ namespace GunGame.Models
         public int MolotovLevelIndex { get; set; } = 0;
         public int MolotovAmmoType { get; set; } = 0;
     }
-
     public class WeaponOrderSettings
-{
-    [JsonProperty("WeaponOrder")]
-    public Dictionary<int, string> WeaponOrder { get; set; }
-
-    [JsonProperty("MultipleKillsPerLevel")]
-    public Dictionary<int, int> MultipleKillsPerLevel { get; set; } = new Dictionary<int, int>();
-
-    [JsonProperty("RandomWeaponReserveLevels")]
-    public string RandomWeaponReserveLevels { get; set; } = "";
-
-    [JsonProperty("RandomWeaponOrder")]
-    public bool RandomWeaponOrder { get; set; }
-
-    // Constructor to ensure non-nullable initialization
-    public WeaponOrderSettings()
     {
-        WeaponOrder = new Dictionary<int, string>();
+        [JsonProperty("WeaponOrder")]
+        public Dictionary<int, string> WeaponOrder { get; set; }
+
+        [JsonProperty("MultipleKillsPerLevel")]
+        public Dictionary<int, int> MultipleKillsPerLevel { get; set; } = new Dictionary<int, int>();
+
+        [JsonProperty("RandomWeaponReserveLevels")]
+        public string RandomWeaponReserveLevels { get; set; } = "";
+
+        [JsonProperty("RandomWeaponOrder")]
+        public bool RandomWeaponOrder { get; set; }
+
+        // Constructor to ensure non-nullable initialization
+        public WeaponOrderSettings()
+        {
+            WeaponOrder = new Dictionary<int, string>();
+        }
     }
-}
     public class Weapon
     {
-        public int Level { get; set; }
+        public int Level { get; set; } = 0;
         public string Name { get; set; } = "";
         public string FullName { get; set; } = "";
-        public int Index { get; set; }
-        public int LevelIndex { get; set; }
-        public int Slot { get; set; }
-        public int Ammo { get; set; }
-        public int ClipSize { get; set; }
-    }
-    public class Leader
-    {
-        public uint Level { get; set; } = 0;
-        public int Slot { get; set; } = 0;
+        public int Index { get; set; } = -1;
+        public int LevelIndex { get; set; }  = -1;
+        public int Slot { get; set; }  = -1;
+        public int Ammo { get; set; }  = -1;
+        public int ClipSize { get; set; }  = -1;
     }
     public class Winner
     {
@@ -121,29 +127,33 @@ namespace GunGame.Models
             Name = winner.PlayerName;
         }
     }
-    public class WinnerEventArgs : EventArgs
+    public class SpawnInfo
     {
-        public int Winner { get; }
-        public int Looser { get; }
-        public WinnerEventArgs(int winner, int looser)
+        public Vector Position { get; set; }
+        public QAngle Rotation { get; set; }
+
+        public SpawnInfo(Vector position, QAngle rotation)
         {
-            Winner = winner;
-            Looser = looser;
+            Position = position;
+            Rotation = rotation;
         }
     }
-    public class KillEventArgs : EventArgs
+    public static class PlayerExtensions
     {
-        public bool Result { get; set; }
-        public int Killer { get; }
-        public int Victim { get; }
-        public string Weapon { get; set; }
-        public bool TeamKill { get; set; }
-        public KillEventArgs(int killer, int victim, string weapon, bool teamkill)
+        public static void ToggleNoclip(this CBasePlayerPawn pawn)
         {
-            Killer = killer;
-            Victim = victim;
-            Weapon = weapon;
-            TeamKill = teamkill;
+            if (pawn.MoveType == MoveType_t.MOVETYPE_NOCLIP)
+            {
+                pawn.MoveType = MoveType_t.MOVETYPE_WALK;
+                Schema.SetSchemaValue(pawn.Handle, "CBaseEntity", "m_nActualMoveType", 2); // walk
+                Utilities.SetStateChanged(pawn, "CBaseEntity", "m_MoveType");
+            }
+            else
+            {
+                pawn.MoveType = MoveType_t.MOVETYPE_NOCLIP;
+                Schema.SetSchemaValue(pawn.Handle, "CBaseEntity", "m_nActualMoveType", 8); // noclip
+                Utilities.SetStateChanged(pawn, "CBaseEntity", "m_MoveType");
+            }
         }
     }
     public enum GGSounds
